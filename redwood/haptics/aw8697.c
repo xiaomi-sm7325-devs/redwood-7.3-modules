@@ -2895,7 +2895,6 @@ int aw8697_haptics_upload_effect(struct input_dev *dev,
 		ret = wait_event_interruptible(aw8697->stop_wait_q, atomic_read(&aw8697->exit_in_rtp_loop) == 0);
 		aw_info("%s  wakeup\n", __func__);
 		if (ret == -ERESTARTSYS) {
-			mutex_unlock(&aw8697->lock);
 			aw_err("%s wake up by signal return erro\n", __func__);
 			return ret;
 		 }

@@ -4534,7 +4534,6 @@ int aw86927_haptics_upload_effect(struct input_dev *dev,
 				atomic_read(&aw86927->exit_in_rtp_loop) == 0);
 		aw_info("%s wakeup\n", __func__);
 		if (ret == -ERESTARTSYS) {
-			mutex_unlock(&aw86927->lock);
 			aw_err("%s wake up by signal return erro\n", __func__);
 			return ret;
 		}
