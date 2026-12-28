@@ -2608,6 +2608,7 @@ static void handle_fbd(enum hal_command_response cmd, void *data)
 		fill_buf_done->flags1 & HAL_BUFFERFLAG_READONLY) {
 		s_vpr_e(inst->sid, "%s: Read only buffer not allowed for OPB\n",
 			__func__);
+		kref_put_mbuf(mbuf);
 		goto exit;
 	}
 
