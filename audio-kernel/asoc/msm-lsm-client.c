@@ -5008,7 +5008,7 @@ static int msm_lsm_add_va_controls(struct snd_soc_pcm_runtime *rtd)
 		snprintf(ctl_name, sizeof(ctl_name), "%s %s",
 			 rtd->dai_link->name, va_mixer_ctl[i].name);
 		ctl_copy.name = ctl_name;
-		pr_err("%s Adding mixer control %s \n",__func__, ctl_copy.name);
+		pr_debug("%s: Adding mixer control %s\n", __func__, ctl_copy.name);
 
 		if (ctl_copy.tlv.c &&
 				(ctl_copy.access &
