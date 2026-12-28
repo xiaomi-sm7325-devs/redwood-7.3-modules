@@ -1275,14 +1275,18 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 	} else {
 		if (map->refs)
 			map->refs--;
-		/* flags is passed as 1 during fastrpc_file_free
+		/*
+		 * A map that an invocation or the DSP still uses stays, on the
+		 * list, until that reference is dropped too. Freeing it here
+		 * would leave a freed map on fl->maps.
+		 *
+		 * flags is passed as 1 during fastrpc_file_free
 		 * (ie process exit), so that maps will be cleared
 		 *  even though references are present.
 		 */
-		if (!map->refs && !map->ctx_refs && !map->dma_handle_refs)
-			hlist_del_init(&map->hn);
-		if (map->refs > 0 && !flags)
+		if (!flags && (map->refs || map->ctx_refs || map->dma_handle_refs))
 			return;
+		hlist_del_init(&map->hn);
 	}
 	if (map->flags == ADSP_MMAP_HEAP_ADDR ||
 				map->flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
@@ -3902,8 +3906,10 @@ static int fastrpc_init_create_dynamic_process(struct fastrpc_file *fl,
 	 * Check if the primary or supplementary group(s) of the process is
 	 * one of the 'privileged' fastrpc GIDs stored in the device-tree.
 	 */
+	spin_lock(&fl->hlock);
 	gid = sorted_lists_intersection(fl->gidlist.gids,
 		fl->gidlist.gidcount, gfa.gidlist.gids, gfa.gidlist.gidcount);
+	spin_unlock(&fl->hlock);
 	if (gid) {
 		ADSPRPC_INFO("PID %d, GID %u is a privileged process\n",
 				fl->tgid, gid);
@@ -5911,11 +5917,11 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static int fastrpc_get_process_gids(struct gid_list *gidlist)
+static int fastrpc_get_process_gids(struct fastrpc_file *fl)
 {
 	struct group_info *group_info = current_cred()->group_info;
 	int i = 0, err = 0, num_gids = group_info->ngroups + 1;
-	unsigned int *gids = NULL;
+	unsigned int *gids = NULL, *old;
 
 	gids = kcalloc(num_gids, sizeof(unsigned int), GFP_KERNEL);
 	if (!gids) {
@@ -5931,8 +5937,14 @@ static int fastrpc_get_process_gids(struct gid_list *gidlist)
 		gids[i] = __kgid_val(group_info->gid[i - 1]);
 
 	sort(gids, num_gids, sizeof(*gids), uint_cmp_func, NULL);
-	gidlist->gids = gids;
-	gidlist->gidcount = num_gids;
+
+	/* Every GETINFO call gets here, so drop the list of the one before */
+	spin_lock(&fl->hlock);
+	old = fl->gidlist.gids;
+	fl->gidlist.gids = gids;
+	fl->gidlist.gidcount = num_gids;
+	spin_unlock(&fl->hlock);
+	kfree(old);
 bail:
 	if (err)
 		kfree(gids);
@@ -6015,7 +6027,7 @@ static int fastrpc_get_info(struct fastrpc_file *fl, uint32_t *info)
 	VERIFY(err, fl != NULL);
 	if (err)
 		goto bail;
-	fastrpc_get_process_gids(&fl->gidlist);
+	fastrpc_get_process_gids(fl);
 	err = fastrpc_set_process_info(fl);
 	if (err)
 		goto bail;
