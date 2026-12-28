@@ -578,6 +578,7 @@ struct fastrpc_mmap {
 	unsigned int ctx_refs; /* Indicates reference count for context map */
 	/* Map in use for dma handle */
 	unsigned int dma_handle_refs;
+	bool handle_ref;	/* One of refs was taken by the first dma handle */
 };
 
 enum fastrpc_perfkeys {
@@ -1351,6 +1352,23 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 	}
 }
 
+/*
+ * Call with map_mutex held after dropping dma_handle_refs. A handle holds a
+ * reference only on a map it created: one that was already there belongs to
+ * whoever mapped it, so its reference must not be dropped here.
+ */
+static void fastrpc_mmap_put_handle(struct fastrpc_mmap *map)
+{
+	if (map->dma_handle_refs)
+		return;
+	if (map->handle_ref) {
+		map->handle_ref = false;
+		fastrpc_mmap_free(map, 0);
+	} else if (!map->refs) {
+		fastrpc_mmap_free(map, 0);
+	}
+}
+
 static int fastrpc_session_alloc(struct fastrpc_channel_ctx *chan, int secure,
 					struct fastrpc_session_ctx **session);
 
@@ -1423,6 +1441,7 @@ static int fastrpc_mmap_create(struct fastrpc_file *fl, int fd,
 	map->frpc_md_index = -1;
 	map->is_filemap = false;
 	map->ctx_refs = 0;
+	map->handle_ref = !take_ref;
 	ktime_get_real_ts64(&map->map_start_time);
 	if (mflags == ADSP_MMAP_HEAP_ADDR ||
 				mflags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
@@ -2044,7 +2063,6 @@ static int context_alloc(struct fastrpc_file *fl, uint32_t kernel,
 
 	INIT_HLIST_NODE(&ctx->hn);
 	INIT_LIST_HEAD(&ctx->asyncn);
-	hlist_add_fake(&ctx->hn);
 	ctx->fl = fl;
 	ctx->maps = (struct fastrpc_mmap **)(&ctx[1]);
 	ctx->lpra = (remote_arg_t *)(&ctx->maps[bufs]);
@@ -2225,8 +2243,8 @@ static void context_free(struct smq_invoke_ctx *ctx)
 	ctx->lrpra = NULL;
 	ctx->magic = 0;
 	ctx->ctxid = 0;
-	if (ctx->fl->profile)
-		kfree(ctx->perf);
+	/* Profiling may have been turned off since it was allocated */
+	kfree(ctx->perf);
 
 	trace_fastrpc_context_free((uint64_t)ctx,
 		ctx->msg.invoke.header.ctx, ctx->handle, ctx->sc);
@@ -2548,7 +2566,7 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 			for (j = bufs; j < i; j++) {
 				if (ctx->maps[j] && ctx->maps[j]->dma_handle_refs) {
 					ctx->maps[j]->dma_handle_refs--;
-					fastrpc_mmap_free(ctx->maps[j], 0);
+					fastrpc_mmap_put_handle(ctx->maps[j]);
 				}
 			}
 			mutex_unlock(&ctx->fl->map_mutex);
@@ -2932,7 +2950,7 @@ static int put_args(uint32_t kernel, struct smq_invoke_ctx *ctx,
 					0, false, &mmap)) {
 			if (mmap && mmap->dma_handle_refs) {
 				mmap->dma_handle_refs = 0;
-				fastrpc_mmap_free(mmap, 0);
+				fastrpc_mmap_put_handle(mmap);
 			}
 		}
 	}
@@ -3523,6 +3541,9 @@ read_async_job:
 			ADSPRPC_DEBUG(
 				"Async early wake response did not reach on time for thread %d handle 0x%x, sc 0x%x\n",
 				ctx->pid, ctx->handle, ctx->sc);
+			/* The DSP still owns it, and it is queued again once done */
+			ctx = NULL;
+			perf_counter = NULL;
 			goto read_async_job;
 		}
 		async_res->jobid = ctx->asyncjob.jobid;
@@ -5060,6 +5081,12 @@ static int fastrpc_internal_mem_map(struct fastrpc_file *fl,
 		goto bail;
 	}
 
+	/* Internal flag: such a map is found without taking a reference */
+	if (ud->m.flags & FASTRPC_MAP_DMA_HANDLE) {
+		err = -EINVAL;
+		goto bail;
+	}
+
 	/* create SMMU mapping */
 	mutex_lock(&fl->map_mutex);
 	VERIFY(err, !fastrpc_mmap_create(fl, ud->m.fd, ud->m.attrs,
@@ -5175,6 +5202,11 @@ static int fastrpc_internal_mmap(struct fastrpc_file *fl,
 		return err;
 	}
 	mutex_lock(&fl->internal_map_mutex);
+	/* Internal flag: such a map is found without taking a reference */
+	if (ud->flags & FASTRPC_MAP_DMA_HANDLE) {
+		err = -EINVAL;
+		goto bail;
+	}
 	if ((ud->flags == ADSP_MMAP_ADD_PAGES) ||
 	    (ud->flags == ADSP_MMAP_ADD_PAGES_LLC)) {
 		if (ud->vaddrin) {
@@ -6476,7 +6508,10 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int ioctl_num,
 			err = -EFAULT;
 			goto bail;
 		}
+		/* Two callers at once would each allocate a session */
+		mutex_lock(&fl->internal_map_mutex);
 		VERIFY(err, 0 == (err = fastrpc_get_info(fl, &info)));
+		mutex_unlock(&fl->internal_map_mutex);
 		if (err)
 			goto bail;
 		K_COPY_TO_USER(err, 0, param, &info, sizeof(info));
