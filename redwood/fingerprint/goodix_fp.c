@@ -68,12 +68,21 @@ static inline int sendnlmsg(void)
 	return 1;
 }
 
-static inline void nl_data_ready(struct sk_buff *__skb)
+#define GF_AID_SYSTEM 1000
+static inline void nl_data_ready(struct sk_buff *skb)
 {
-	struct sk_buff *skb = skb_get(__skb);
-	struct nlmsghdr *nlh = nlmsg_hdr(skb);
-	pid = nlh->nlmsg_pid;
-	kfree_skb(skb);
+	kuid_t uid = NETLINK_CREDS(skb)->uid;
+
+	if (skb->len < NLMSG_HDRLEN)
+		return;
+	/*
+	 * The sender names the socket that gets the sensor's events. That is the
+	 * fingerprint HAL, which runs as system and has no CAP_NET_ADMIN.
+	 */
+	if (!uid_eq(uid, GLOBAL_ROOT_UID) &&
+	    !uid_eq(uid, KUIDT_INIT(GF_AID_SYSTEM)))
+		return;
+	pid = nlmsg_hdr(skb)->nlmsg_pid;
 }
 
 #define NETLINK_TEST 25
