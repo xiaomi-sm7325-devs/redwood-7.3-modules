@@ -2277,6 +2277,10 @@ static ssize_t aw8697_file_write(struct file *filp, const char *buff,
 	unsigned char *pbuff = NULL;
 
 	aw_info("%s enter\n", __func__);
+	/* kzalloc(0) is not NULL, but there is no command byte to read */
+	if (!len)
+		return 0;
+
 	pbuff = (unsigned char *)kzalloc(len, GFP_KERNEL);
 	if (pbuff == NULL) {
 		aw_err("%s: alloc memory fail\n", __func__);
@@ -2285,6 +2289,7 @@ static ssize_t aw8697_file_write(struct file *filp, const char *buff,
 	ret = copy_from_user(pbuff, buff, len);
 	if (ret) {
 		aw_err("%s: copy from user fail\n", __func__);
+		kfree(pbuff);
 		return len;
 	}
 
