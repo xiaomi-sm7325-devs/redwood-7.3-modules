@@ -1992,6 +1992,7 @@ static int fts_get_charging_status(void)
 	if (dc_psy) {
 		ret = power_supply_get_property(dc_psy,
 						POWER_SUPPLY_PROP_ONLINE, &val);
+		power_supply_put(dc_psy);
 		if (ret < 0)
 			FTS_ERROR("Couldn't get DC online status, rc=%d\n",
 				  ret);
@@ -2003,6 +2004,7 @@ static int fts_get_charging_status(void)
 	if (usb_psy) {
 		ret = power_supply_get_property(usb_psy,
 						POWER_SUPPLY_PROP_ONLINE, &val);
+		power_supply_put(usb_psy);
 		if (ret < 0)
 			FTS_ERROR("Couldn't get usb online status, rc=%d\n",
 				  ret);
@@ -2457,6 +2459,12 @@ static int fts_set_cur_value(int mode, int value)
 
 static int fts_reset_mode(int mode)
 {
+	/* The mode comes from user space and indexes touch_mode[] */
+	if (mode < 0) {
+		FTS_ERROR("mode:%d don't support", mode);
+		return -EINVAL;
+	}
+
 	if (mode == Touch_Game_Mode) {
 		fts_restore_normal_mode();
 		fts_data->gamemode_enabled = false;
