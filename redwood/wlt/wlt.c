@@ -174,6 +174,12 @@ static void wlt_sched_switch(void *unused, bool preempt, struct task_struct *pre
 	WRITE_ONCE(w->busy_since, busy ? now : 0);
 }
 
+/* The other CPU can switch after @end was sampled, which puts @from past it */
+static inline u64 wlt_span(u64 end, u64 from)
+{
+	return end > from ? end - from : 0;
+}
+
 /*
  * Scaled CFS run time of @cpu in its last complete window and in the current
  * one up to @now. Read from another CPU without the runqueue lock, so a value
@@ -195,11 +201,11 @@ static void wlt_read(int cpu, u64 now, u64 win, u64 *last, u64 *cur)
 	if (now - start >= 2 * win) {
 		*last = *cur = since ? full : 0;
 	} else if (now >= start + win) {
-		*last = min(c + (since ? wlt_scale(cpu, start + win - max(since, start)) : 0), full);
+		*last = min(c + (since ? wlt_scale(cpu, wlt_span(start + win, max(since, start))) : 0), full);
 		*cur = since ? min(wlt_scale(cpu, now - (start + win)), full) : 0;
 	} else {
 		*last = min(p, full);
-		*cur = min(c + (since ? wlt_scale(cpu, now - max(since, start)) : 0), full);
+		*cur = min(c + (since ? wlt_scale(cpu, wlt_span(now, max(since, start))) : 0), full);
 	}
 }
 
