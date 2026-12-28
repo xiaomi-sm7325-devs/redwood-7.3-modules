@@ -957,6 +957,9 @@ static int get_aux_command(void __user *ptr, u64 generic_size,
 	if (generic.type != type)
 		return -EINVAL;
 
+	/* Fields that a shorter struct from the caller leaves out read as zero */
+	memset(auxcmd, 0, auxcmd_size);
+
 	size = min_t(u64, auxcmd_size, generic.size);
 	if (copy_from_user(auxcmd, u64_to_user_ptr(generic.priv), size))
 		return -EFAULT;
