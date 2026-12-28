@@ -374,8 +374,10 @@ struct page *rmnet_mem_get_pages_entry(gfp_t gfp_mask, unsigned int order, int *
 				/* Could have gone up an order and skip cached check above,
 				 * remove from cache if so. To avoid taken page in cache
 				 */
-				if (!list_empty(&mem_info->cache_head))
+				if (!list_empty(&mem_info->cache_head)) {
 					list_del_init(&mem_info->cache_head);
+					cache_pool_size[j]--;
+				}
 				break;
 			}
 			list_rotate_left(&rmnet_mem_pool[j]);
