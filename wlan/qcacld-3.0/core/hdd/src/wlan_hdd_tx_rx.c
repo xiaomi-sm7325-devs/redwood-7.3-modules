@@ -1670,6 +1670,21 @@ static bool hdd_is_rx_wake_lock_needed(struct sk_buff *skb)
 	return false;
 }
 
+/*
+ * Stay awake this long after a unicast packet, for when the ini has no
+ * rx_wakelock_timeout: a suspend begun between the packets of one exchange
+ * gets aborted by the next one. 0, the default, leaves it off.
+ */
+static unsigned int rx_wakelock_ms;
+module_param(rx_wakelock_ms, uint, 0644);
+MODULE_PARM_DESC(rx_wakelock_ms, "Time to stay awake after a unicast RX packet, in ms (max 100)");
+
+static uint32_t hdd_rx_wakelock_timeout(struct hdd_context *hdd_ctx)
+{
+	return hdd_ctx->config->rx_wakelock_timeout ?:
+		min(READ_ONCE(rx_wakelock_ms), 100U);
+}
+
 #ifdef RECEIVE_OFFLOAD
 /**
  * hdd_resolve_rx_ol_mode() - Resolve Rx offload method, LRO or GRO
@@ -2585,17 +2600,16 @@ QDF_STATUS hdd_rx_packet_cbk(void *adapter_context,
 
 		/* hold configurable wakelock for unicast traffic */
 		if (!hdd_is_current_high_throughput(hdd_ctx) &&
-		    hdd_ctx->config->rx_wakelock_timeout &&
+		    hdd_rx_wakelock_timeout(hdd_ctx) &&
 		    sta_ctx->conn_info.is_authenticated)
 			wake_lock = hdd_is_rx_wake_lock_needed(skb);
 
 		if (wake_lock) {
 			cds_host_diag_log_work(&hdd_ctx->rx_wake_lock,
-						   hdd_ctx->config->rx_wakelock_timeout,
+						   hdd_rx_wakelock_timeout(hdd_ctx),
 						   WIFI_POWER_EVENT_WAKELOCK_HOLD_RX);
 			qdf_wake_lock_timeout_acquire(&hdd_ctx->rx_wake_lock,
-							  hdd_ctx->config->
-								  rx_wakelock_timeout);
+						      hdd_rx_wakelock_timeout(hdd_ctx));
 		}
 
 		/* Remove SKB from internal tracking table before submitting
