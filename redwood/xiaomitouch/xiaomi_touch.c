@@ -67,6 +67,17 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 		return -ENOMEM;
 	}
 
+	/*
+	 * buf[2] is the number of values from buf[3] on. They are copied to
+	 * thp_cmd_buf behind a 4 entry header, so that is the tighter limit.
+	 */
+	if (user_cmd == SET_LONG_VALUE &&
+	    (buf[2] < 0 || buf[2] > MAX_BUF_SIZE - 4)) {
+		pr_err("%s invalid value count %d\n", __func__, buf[2]);
+		mutex_unlock(&dev->mutex);
+		return -EINVAL;
+	}
+
 	pr_info("%s cmd:%d, touchId:%d, mode:%d, value:%d\n", __func__, user_cmd, buf[0], buf[1], buf[2]);
 
 	switch (user_cmd) {
@@ -90,7 +101,7 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 			ret = touch_data->getModeAll(buf[1], buf);
 		break;
 	case SET_LONG_VALUE:
-		if (touch_data->setModeLongValue && buf[2] <= MAX_BUF_SIZE)
+		if (touch_data->setModeLongValue)
 			ret = touch_data->setModeLongValue(buf[1], buf[2], &buf[3]);
 		break;
 	default:
@@ -153,6 +164,12 @@ static int xiaomi_touch_dev_mmap(struct file *file, struct vm_area_struct *vma)
 	tx_num = pdata->touch_data->get_touch_tx_num();
 	rx_num = pdata->touch_data->get_touch_rx_num();
 	*/
+
+	/* Only raw_data may be mapped, not the memory behind it */
+	if (offset >= RAW_SIZE || size > RAW_SIZE - offset) {
+		pr_err("%s invalid range, offset:%lu, size:%lu\n", __func__, offset, size);
+		return -EINVAL;
+	}
 
 	pos = (unsigned long)pdata->phy_base + offset;
 	page = pos >> PAGE_SHIFT;
@@ -616,7 +633,9 @@ struct device_attribute *attr, const char *buf, size_t count)
 			}
 		} else if (*p == ' ') {
 			if (new_data) {
-				i++;
+				/* input[] is full, ignore the rest */
+				if (++i >= MAX_BUF_SIZE)
+					break;
 				new_data = false;
 			}
 		} else {
