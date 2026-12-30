@@ -10,7 +10,7 @@
  *
  * So wait UCSI_GRACE_MS after the cable changes and only step in if the role
  * is still not what the "usb" power supply says: device role while a data
- * cable is in, none when it is out or it is a wall charger (DCP). Stepping
+ * cable is in, none when it is out or it is a wall charger (DCP, HVDCP). Stepping
  * in at once raced UCSI, which then set none again on its next status, so
  * the USB link dropped and came back. Holding the device role all the time
  * kept dwc3-msm's wakeup source active for good, so the phone never
@@ -22,6 +22,12 @@
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
+/* Quick Charge types from drivers/power/supply/qti_battery_charger.h, 0x83 is a floating port */
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP		0x80
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3	0x81
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5	0x82
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3_CLASSB	0x84
+
 static struct delayed_work work;
 
 /* Time UCSI gets after a cable change before this driver sets the role */
@@ -31,6 +37,25 @@ static struct delayed_work work;
 static struct notifier_block psy_nb;
 static struct usb_role_switch *sw;
 static int tries;
+
+/*
+ * Wall chargers have nobody to talk to; a computer's Type-C port may well
+ * show up as C or PD, so those count as a data cable. So does a floating
+ * port, which can be a computer behind a poor cable.
+ */
+static bool usbrole_wall_charger(int type)
+{
+	switch (type) {
+	case POWER_SUPPLY_USB_TYPE_DCP:
+	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3_CLASSB:
+		return true;
+	}
+	return false;
+}
 
 static enum usb_role usbrole_wanted(void)
 {
@@ -43,13 +68,9 @@ static enum usb_role usbrole_wanted(void)
 
 	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) &&
 	    val.intval) {
-		/*
-		 * Only a dedicated wall charger has nobody to talk to; a
-		 * computer's Type-C port may well show up as C or PD.
-		 */
 		if (power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE,
 					      &val) ||
-		    val.intval != POWER_SUPPLY_USB_TYPE_DCP)
+		    !usbrole_wall_charger(val.intval))
 			role = USB_ROLE_DEVICE;
 	}
 
