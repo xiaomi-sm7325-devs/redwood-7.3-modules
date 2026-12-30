@@ -837,6 +837,13 @@ static void cass_can_migrate_task(void *unused, struct task_struct *p, int dst_c
 		*can_migrate = 0;
 }
 
+/*
+ * Set by sched_wlt while its window load alone picks the clock. The floor
+ * below would then be worked out on every schedutil update and thrown away.
+ */
+bool cass_clock_by_wlt;
+EXPORT_SYMBOL_GPL(cass_clock_by_wlt);
+
 /* PELT forgets the work of ended tasks, so a cluster's busy share keeps a floor under the clock */
 static void cass_cpu_util_cfs_boost(void *unused, int cpu, unsigned long *ret)
 {
@@ -847,7 +854,7 @@ static void cass_cpu_util_cfs_boost(void *unused, int cpu, unsigned long *ret)
 	u64 now, busy = 0, last, before;
 	int i;
 
-	if (!win)
+	if (!win || READ_ONCE(cass_clock_by_wlt))
 		return;
 
 	policy = cpufreq_cpu_get_raw(cpu);

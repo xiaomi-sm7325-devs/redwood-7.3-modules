@@ -27,8 +27,25 @@
 #include <trace/hooks/sched.h>
 #include "kernel/sched/sched.h"
 
+/* In sched_cass: its own clock floor is only of use when this doesn't pick the clock */
+extern bool cass_clock_by_wlt;
+
 static unsigned int mode = 1;
-module_param(mode, uint, 0644);
+
+static int wlt_mode_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (!ret)
+		WRITE_ONCE(cass_clock_by_wlt, READ_ONCE(mode) == 1);
+	return ret;
+}
+
+static const struct kernel_param_ops wlt_mode_ops = {
+	.set = wlt_mode_set,
+	.get = param_get_uint,
+};
+module_param_cb(mode, &wlt_mode_ops, &mode, 0644);
 MODULE_PARM_DESC(mode, "Frequency signal: 0 PELT, 1 window load (default), 2 the higher of the two");
 
 static unsigned int window_ms = 8;
@@ -265,11 +282,13 @@ static int __init wlt_init(void)
 		return ret;
 	}
 
+	WRITE_ONCE(cass_clock_by_wlt, READ_ONCE(mode) == 1);
 	return 0;
 }
 
 static void __exit wlt_exit(void)
 {
+	WRITE_ONCE(cass_clock_by_wlt, false);
 	unregister_trace_android_vh_map_util_freq(wlt_map_util_freq, NULL);
 	unregister_trace_sched_switch(wlt_sched_switch, NULL);
 	tracepoint_synchronize_unregister();
