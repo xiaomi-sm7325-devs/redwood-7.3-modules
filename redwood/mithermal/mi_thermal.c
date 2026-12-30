@@ -49,7 +49,7 @@ static ssize_t name##_store(struct device *d, struct device_attribute *a,	\
 }										\
 static DEVICE_ATTR(name, 0664, name##_show, name##_store)
 
-#define STR_NODE_INIT(name, mode, init_str)					\
+#define STR_NODE_HOOK(name, mode, init_str, on_store)				\
 static char name##_buf[128] = init_str;						\
 static DEFINE_MUTEX(name##_lock);						\
 static ssize_t name##_show(struct device *d, struct device_attribute *a,	\
@@ -67,12 +67,18 @@ static ssize_t name##_store(struct device *d, struct device_attribute *a,	\
 {										\
 	mutex_lock(&name##_lock);						\
 	strscpy(name##_buf, buf, sizeof(name##_buf));				\
+	on_store;								\
 	mutex_unlock(&name##_lock);						\
 	return len;								\
 }										\
 static DEVICE_ATTR(name, mode, name##_show, name##_store)
 
+#define STR_NODE_INIT(name, mode, init_str) STR_NODE_HOOK(name, mode, init_str, (void)0)
 #define STR_NODE(name, mode) STR_NODE_INIT(name, mode, "")
+
+/* When mi_thermald last wrote the skin temperature, under its node's lock */
+static unsigned long skin_stamp;
+static bool skin_seen;
 
 INT_NODE(sconfig);
 INT_NODE(balance_mode);
@@ -87,7 +93,7 @@ INT_NODE(cpu_nolimit_temp);
 INT_NODE(charger_only_index);
 INT_NODE(atc_enable);
 STR_NODE(boost, 0644);
-STR_NODE(board_sensor_temp, 0664);
+STR_NODE_HOOK(board_sensor_temp, 0664, "", (skin_stamp = jiffies, skin_seen = true));
 STR_NODE(board_sensor_second_temp, 0664);
 STR_NODE(board_sensor_temp_comp, 0664);
 STR_NODE(board_sensor_other_temp, 0664);
@@ -330,6 +336,8 @@ MODULE_PARM_DESC(smart_charge_slope, "Smoothed skin temperature slope, in mC per
 #define SC_CUT_GAP		(15 * HZ)
 #define SC_RAISE_GAP		(30 * HZ)
 #define SC_MAX_UA		12000000
+/* mi_thermald writes the skin temperature all the time; older than this, it has stopped */
+#define SC_SKIN_STALE		(120 * HZ)
 
 /*
  * Battery current per thermal level, measured on redwood with a 33 W
@@ -416,20 +424,31 @@ static int sc_batt_prop(enum power_supply_property prop, int *val)
 	return ret;
 }
 
+/* -ENODATA: mi_thermald never ran (off-mode charging). Other errors: it did, but not usably now */
 static int sc_read_skin(int *mc)
 {
 	char buf[sizeof(board_sensor_temp_buf)];
+	bool seen, stale;
 
 	mutex_lock(&board_sensor_temp_lock);
 	strscpy(buf, board_sensor_temp_buf, sizeof(buf));
+	seen = skin_seen;
+	stale = time_after(jiffies, skin_stamp + SC_SKIN_STALE);
 	mutex_unlock(&board_sensor_temp_lock);
-	return kstrtoint(strim(buf), 10, mc);
+
+	if (!seen)
+		return -ENODATA;
+	if (stale)
+		return -ESTALE;
+	if (kstrtoint(strim(buf), 10, mc) || *mc < 0 || *mc > 80000)
+		return -EINVAL;
+	return 0;
 }
 
 static void sc_work_fn(struct work_struct *work)
 {
 	int status, soc, batt_temp, cur_ua, skin, prev, inst, pred, target, err;
-	int budget, floor, pct = 0, level;
+	int budget, floor, pct = 0, level, skin_err;
 	unsigned long now = jiffies;
 
 	if (!READ_ONCE(smart_charge) || !atomic_read(&usb_online)) {
@@ -437,14 +456,33 @@ static void sc_work_fn(struct work_struct *work)
 		return;
 	}
 
-	if (!sc_get_devices() || sc_batt_prop(POWER_SUPPLY_PROP_STATUS, &status) ||
-	    status != POWER_SUPPLY_STATUS_CHARGING ||
-	    sc_batt_prop(POWER_SUPPLY_PROP_CAPACITY, &soc) ||
-	    sc_batt_prop(POWER_SUPPLY_PROP_TEMP, &batt_temp) ||
-	    sc_batt_prop(POWER_SUPPLY_PROP_CURRENT_NOW, &cur_ua) ||
-	    sc_read_skin(&skin) || skin < 0 || skin > 80000) {
+	/* A failed read says nothing about the heat, so keep the level as it is */
+	if (!sc_get_devices() || sc_batt_prop(POWER_SUPPLY_PROP_STATUS, &status))
+		goto out;
+	if (status != POWER_SUPPLY_STATUS_CHARGING) {
 		sc_release();
 		goto out;
+	}
+	if (sc_batt_prop(POWER_SUPPLY_PROP_CAPACITY, &soc) ||
+	    sc_batt_prop(POWER_SUPPLY_PROP_TEMP, &batt_temp) ||
+	    sc_batt_prop(POWER_SUPPLY_PROP_CURRENT_NOW, &cur_ua))
+		goto out;
+
+	skin_err = sc_read_skin(&skin);
+	if (skin_err == -ENODATA) {
+		sc_release();
+		goto out;
+	}
+	if (skin_err) {
+		/* Blind to the skin: no faster than the floor or the last budget, the battery limits still hold */
+		if (sc_valid)
+			pr_warn("mi_thermal: no skin temperature (%d), limiting the charge\n",
+				skin_err);
+		sc_valid = false;
+		skin = 0;
+		budget = min(sc_budget_ua, READ_ONCE(sc_min_ua));
+		floor = 0;
+		goto limits;
 	}
 
 	if (!sc_valid) {
@@ -487,8 +525,9 @@ static void sc_work_fn(struct work_struct *work)
 		sc_last_up = now;
 	}
 
-	/* The charger firmware guards the cell too, these keep a margin */
 	floor = READ_ONCE(sc_min_ua);
+limits:
+	/* The charger firmware guards the cell too, these keep a margin */
 	if (batt_temp >= 450 || skin >= 47000) {
 		floor = 0;
 		budget = min(budget, 500000);
