@@ -76,6 +76,11 @@ static unsigned int zone_headroom_pct = 110;
 module_param(zone_headroom_pct, uint, 0644);
 MODULE_PARM_DESC(zone_headroom_pct, "Clock headroom inside the top zone, in % (100-150)");
 
+static bool tick_account;
+module_param(tick_account, bool, 0644);
+MODULE_PARM_DESC(tick_account,
+		 "Account on every tick at the clock the time was run at, not at the clock of the next switch (default N)");
+
 /*
  * @act with headroom: the cluster's headroom up to the zone, then the smaller
  * zone headroom, held at the zone start where the two meet so the result never
@@ -118,6 +123,7 @@ struct wlt_cpu {
 	u64 busy_since;	/* a CFS task has run since then, 0 if none is running */
 	u64 cur;	/* scaled CFS run time in the current window */
 	u64 prev;	/* scaled CFS run time in the last complete window */
+	unsigned long scale;	/* clock scale when time was last accounted */
 };
 
 static DEFINE_PER_CPU(struct wlt_cpu, wlt_cpu);
@@ -135,10 +141,21 @@ static inline u64 wlt_align(u64 now, u64 win)
 	return now - rem;
 }
 
-/* Run time at the CPU's current clock, as run time at its highest clock */
+/*
+ * Run time since the last accounting, as run time at the CPU's highest clock.
+ * With tick_account that stretch is a tick at most and counts at the clock it
+ * started with, otherwise all of it counts at the current clock.
+ */
 static inline u64 wlt_scale(int cpu, u64 delta)
 {
-	return (delta * per_cpu(arch_freq_scale, cpu)) >> SCHED_CAPACITY_SHIFT;
+	unsigned long scale = 0;
+
+	if (READ_ONCE(tick_account))
+		scale = READ_ONCE(per_cpu(wlt_cpu, cpu).scale);
+	if (!scale)
+		scale = per_cpu(arch_freq_scale, cpu);
+
+	return (delta * scale) >> SCHED_CAPACITY_SHIFT;
 }
 
 /* Bring this CPU's windows up to @now; runs in the context switch */
@@ -174,6 +191,7 @@ static void wlt_account(struct wlt_cpu *w, int cpu, u64 now, u64 win)
 		w->cur += wlt_scale(cpu, now - max(w->busy_since, w->win_start));
 		w->busy_since = now;
 	}
+	WRITE_ONCE(w->scale, per_cpu(arch_freq_scale, cpu));
 }
 
 static void wlt_sched_switch(void *unused, bool preempt, struct task_struct *prev,
@@ -189,6 +207,15 @@ static void wlt_sched_switch(void *unused, bool preempt, struct task_struct *pre
 
 	wlt_account(w, cpu, now, wlt_window_ns());
 	WRITE_ONCE(w->busy_since, busy ? now : 0);
+}
+
+/* Runs on the ticking CPU with interrupts off, so it can't race with its switches */
+static void wlt_tick(void *unused, struct rq *rq)
+{
+	int cpu = smp_processor_id();
+
+	if (READ_ONCE(tick_account))
+		wlt_account(per_cpu_ptr(&wlt_cpu, cpu), cpu, sched_clock(), wlt_window_ns());
 }
 
 /* The other CPU can switch after @end was sampled, which puts @from past it */
@@ -209,14 +236,15 @@ static void wlt_read(int cpu, u64 now, u64 win, u64 *last, u64 *cur)
 	u64 since = READ_ONCE(w->busy_since);
 	u64 c = READ_ONCE(w->cur);
 	u64 p = READ_ONCE(w->prev);
-	u64 full = wlt_scale(cpu, win);
+	/* Accounted time can be from a higher clock than the current one with tick_account */
+	u64 full = READ_ONCE(tick_account) ? win : wlt_scale(cpu, win);
 
 	*last = *cur = 0;
 	if (!start || now < start)
 		return;
 
 	if (now - start >= 2 * win) {
-		*last = *cur = since ? full : 0;
+		*last = *cur = since ? wlt_scale(cpu, win) : 0;
 	} else if (now >= start + win) {
 		*last = min(c + (since ? wlt_scale(cpu, wlt_span(start + win, max(since, start))) : 0), full);
 		*cur = since ? min(wlt_scale(cpu, now - (start + win)), full) : 0;
@@ -282,6 +310,14 @@ static int __init wlt_init(void)
 		return ret;
 	}
 
+	ret = register_trace_android_vh_scheduler_tick(wlt_tick, NULL);
+	if (ret) {
+		unregister_trace_android_vh_map_util_freq(wlt_map_util_freq, NULL);
+		unregister_trace_sched_switch(wlt_sched_switch, NULL);
+		tracepoint_synchronize_unregister();
+		return ret;
+	}
+
 	WRITE_ONCE(cass_clock_by_wlt, READ_ONCE(mode) == 1);
 	return 0;
 }
@@ -289,6 +325,7 @@ static int __init wlt_init(void)
 static void __exit wlt_exit(void)
 {
 	WRITE_ONCE(cass_clock_by_wlt, false);
+	unregister_trace_android_vh_scheduler_tick(wlt_tick, NULL);
 	unregister_trace_android_vh_map_util_freq(wlt_map_util_freq, NULL);
 	unregister_trace_sched_switch(wlt_sched_switch, NULL);
 	tracepoint_synchronize_unregister();
