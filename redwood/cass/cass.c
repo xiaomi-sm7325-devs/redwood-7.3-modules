@@ -454,14 +454,17 @@ done:
 
 /*
  * The PowerHAL lifts the prime CPU's minimum clock to its maximum only for
- * an app launch; nothing else pins it there. A thermal cap lowers both, so
- * compare with the current maximum, not the hardware one.
+ * an app launch; nothing else asks for that. Look at the minimum asked for,
+ * not policy->min: a thermal or power saving cap pulls that down to the
+ * capped maximum, and the two being equal looked like a launch that never
+ * ended, with the foreground app sent to the big CPUs on a hot phone.
  */
 static inline bool cass_launch_boost(void)
 {
 	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(nr_cpu_ids - 1);
 
-	return policy && READ_ONCE(policy->min) >= READ_ONCE(policy->max);
+	return policy && READ_ONCE(policy->constraints.min_freq.target_value) >=
+			 (s32)policy->cpuinfo.max_freq;
 }
 
 /*
