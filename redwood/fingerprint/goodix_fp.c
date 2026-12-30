@@ -41,6 +41,7 @@ static struct gf_dev {
 	struct wakeup_source *fp_wakelock;
 	struct gpio_desc *irq_gpio, *rst_gpio;
 	int irq, irq_requested, irq_enabled;
+	int users;
 } gf;
 
 #define MAX_MSGSIZE 2
@@ -147,13 +148,14 @@ static inline void gf_setup(struct gf_dev *gf_dev)
 		gf_dev->vreg = NULL;
 		return;
 	}
-	if (regulator_is_enabled(gf_dev->vreg)) {
+	if (regulator_is_enabled(gf_dev->vreg))
 		regulator_set_load(gf_dev->vreg, 200000);
-	} else if (!regulator_is_enabled(gf_dev->vreg)) {
-		if (regulator_enable(gf_dev->vreg))
-			return;
+	/* Hold it even if it is on already, so that gf_cleanup() drops our own vote */
+	if (regulator_enable(gf_dev->vreg)) {
+		dev_err(&gf_dev->spi->dev, "enabling l3c_vdd failed\n");
+		regulator_put(gf_dev->vreg);
+		gf_dev->vreg = NULL;
 	}
-	return;
 }
 
 static inline void gf_cleanup(struct gf_dev *gf_dev)
@@ -164,8 +166,7 @@ static inline void gf_cleanup(struct gf_dev *gf_dev)
 		gf_dev->irq_requested = 0;
 	}
 	if (gf_dev->vreg) {
-		if (regulator_is_enabled(gf_dev->vreg))
-			regulator_disable(gf_dev->vreg);
+		regulator_disable(gf_dev->vreg);
 		regulator_put(gf_dev->vreg);
 		gf_dev->vreg = NULL;
 	}
@@ -177,9 +178,9 @@ static inline void gpio_reset(struct gf_dev *gf_dev)
 		return;
 	gpiod_direction_output(gf_dev->rst_gpio, 1);
 	gpiod_set_value(gf_dev->rst_gpio, 0);
-	mdelay(3);
+	usleep_range(3000, 3500);
 	gpiod_set_value(gf_dev->rst_gpio, 1);
-	mdelay(3);
+	usleep_range(3000, 3500);
 }
 
 #define GF_IOC_MAGIC 'g'
@@ -196,7 +197,7 @@ static inline long gf_ioctl(struct file *filp, unsigned int cmd,
 	case GF_IOC_INIT:
 		if (copy_to_user((void __user *)arg, (void *)&netlink_route,
 				 sizeof(u8)))
-			break;
+			return -EFAULT;
 		break;
 	case GF_IOC_DISABLE_IRQ:
 		irq_switch(gf_dev, 0);
@@ -220,7 +221,8 @@ static inline int gf_open(struct inode *inode, struct file *filp)
 	mutex_lock(&gf_lock);
 	filp->private_data = gf_dev;
 	nonseekable_open(inode, filp);
-	gf_setup(gf_dev);
+	if (!gf_dev->users++)
+		gf_setup(gf_dev);
 	gpio_reset(gf_dev);
 	mutex_unlock(&gf_lock);
 	return 0;
@@ -232,7 +234,8 @@ static inline int gf_release(struct inode *inode, struct file *filp)
 	mutex_lock(&gf_lock);
 	gf_dev = filp->private_data;
 	filp->private_data = NULL;
-	gf_cleanup(gf_dev);
+	if (!--gf_dev->users)
+		gf_cleanup(gf_dev);
 	mutex_unlock(&gf_lock);
 	return 0;
 }
@@ -290,7 +293,7 @@ static inline void gf_remove(struct platform_device *pdev)
 
 	if (gf_dev->input) {
 		input_unregister_device(gf_dev->input);
-		input_free_device(gf_dev->input);
+		gf_dev->input = NULL;
 	}
 	mutex_lock(&gf_lock);
 	list_del(&gf_dev->device_entry);
