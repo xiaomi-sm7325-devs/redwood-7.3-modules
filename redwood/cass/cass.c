@@ -211,6 +211,12 @@ static void cass_sched_switch(void *unused, bool preempt, struct task_struct *pr
 	b->busy_since = is_idle_task(next) ? 0 : now;
 }
 
+/* The other CPU can switch into a new window meanwhile, which puts @from past @end */
+static inline u64 cass_span(u64 end, u64 from)
+{
+	return end > from ? end - from : 0;
+}
+
 /* Busy time of @cpu in the last two complete windows, read from another CPU without a lock */
 static void cass_busy_windows(int cpu, u64 now, u64 win, u64 *last, u64 *before)
 {
@@ -224,7 +230,7 @@ static void cass_busy_windows(int cpu, u64 now, u64 win, u64 *last, u64 *before)
 		*last = since ? win : 0;
 		*before = *last;
 	} else if (now >= start + win) {
-		*last = min(cur + (since ? start + win - max(since, start) : 0), win);
+		*last = min(cur + (since ? cass_span(start + win, max(since, start)) : 0), win);
 		*before = prev;
 	} else {
 		*last = prev;
